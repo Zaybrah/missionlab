@@ -8,6 +8,7 @@ const view3d = (() => {
   const T = window.THREE, cv = $('view3d');
   let renderer = null, scene, camera, mapMesh = null, borderLines = null, grid = null, geoMesh = null, geoEdges = null, ghostMesh = null, ghostEdges = null;
   let enemyGroup, extraGroup, liveGroup, areaGroup, raf = 0, last = 0, mono = 'monospace';
+  let geoAll = null, mapKey = '', geoKey = '';       // the whole solid map with its creases, and the hidden floors each was last drawn without
   let yaw = 0, pitch = -0.7, started = false;
   const keys = new Set(), fly = new Set(['w', 'a', 's', 'd', 'q', 'e', 'shift']);
   const col = name => new T.Color(css[name]);
@@ -87,23 +88,30 @@ const view3d = (() => {
     while (grp.children.length) grp.children.pop().traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) { if (c.material.map) c.material.map.dispose(); c.material.dispose(); } });
   }
   const lines = a => { const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(a, 3)); return g; };
+  // Floors that Floors and rooms hides are left out, exactly as on the flat map (groundPaths, 24-drawing.js).
   function buildMap() {
     drop(mapMesh, borderLines, grid); mapMesh = borderLines = grid = null;
+    mapKey = outlinerHiddenFloorsKey();
     const m = state.map; if (!m) return;
-    const pos = new Float32Array(m.n * 9), colr = new Float32Array(m.n * 9), lo = col('ground-lo'), hi = col('ground-hi'), span = (m.bounds.maxY - m.bounds.minY) || 1;
-    for (let i = 0; i < m.n * 3; i++) {
-      pos[i * 3] = m.tris[i * 3]; pos[i * 3 + 1] = m.tris[i * 3 + 1] + (state.geo ? 0.04 : 0); pos[i * 3 + 2] = -m.tris[i * 3 + 2];
-      const k = (m.avgY[Math.floor(i / 3)] - m.bounds.minY) / span;
-      colr[i * 3] = lo.r + (hi.r - lo.r) * k; colr[i * 3 + 1] = lo.g + (hi.g - lo.g) * k; colr[i * 3 + 2] = lo.b + (hi.b - lo.b) * k;
-    }
+    const hide = mapKey ? y => outlinerFloorLook(y) === 'hidden' : () => false, keep = [];
+    for (let t = 0; t < m.n; t++) if (!hide(m.avgY[t])) keep.push(t);
+    const pos = new Float32Array(keep.length * 9), colr = new Float32Array(keep.length * 9), lo = col('ground-lo'), hi = col('ground-hi'), span = (m.bounds.maxY - m.bounds.minY) || 1;
+    keep.forEach((t, n) => {
+      const k = (m.avgY[t] - m.bounds.minY) / span;
+      for (let v = 0; v < 3; v++) {
+        const i = t * 3 + v, o = (n * 3 + v) * 3;
+        pos[o] = m.tris[i * 3]; pos[o + 1] = m.tris[i * 3 + 1] + (state.geo ? 0.04 : 0); pos[o + 2] = -m.tris[i * 3 + 2];
+        colr[o] = lo.r + (hi.r - lo.r) * k; colr[o + 1] = lo.g + (hi.g - lo.g) * k; colr[o + 2] = lo.b + (hi.b - lo.b) * k;
+      }
+    });
     const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(pos, 3)); g.setAttribute('color', new T.BufferAttribute(colr, 3));
     // With the solid map loaded, the walkable ground becomes a thin film over its floors; on its own it is the map,
     // shaded from low to high as on the flat map.
     mapMesh = new T.Mesh(g, state.geo ? new T.MeshBasicMaterial({ color: col('ground-hi'), transparent: true, opacity: 0.4, side: T.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })
                                       : new T.MeshBasicMaterial({ vertexColors: true, side: T.DoubleSide }));
-    const e = m.borders, lp = new Float32Array(e.length / 5 * 6);
-    for (let i = 0, o = 0; i < e.length; i += 5, o += 6) { lp[o] = e[i]; lp[o + 1] = e[i + 4] + 0.06; lp[o + 2] = -e[i + 1]; lp[o + 3] = e[i + 2]; lp[o + 4] = e[i + 4] + 0.06; lp[o + 5] = -e[i + 3]; }
-    borderLines = new T.LineSegments(lines(lp), new T.LineBasicMaterial({ color: col('wall'), transparent: true, opacity: state.geo ? 0.5 : 0.9 }));
+    const e = m.borders, all = new Float32Array(e.length / 5 * 6); let o = 0;
+    for (let i = 0; i < e.length; i += 5) { if (hide(e[i + 4])) continue; all[o] = e[i]; all[o + 1] = e[i + 4] + 0.06; all[o + 2] = -e[i + 1]; all[o + 3] = e[i + 2]; all[o + 4] = e[i + 4] + 0.06; all[o + 5] = -e[i + 3]; o += 6; }
+    borderLines = new T.LineSegments(lines(all.slice(0, o)), new T.LineBasicMaterial({ color: col('wall'), transparent: true, opacity: state.geo ? 0.5 : 0.9 }));
     // A ten-metre grid a metre under the lowest floor, for scale; its lines lie on whole tens, as the game counts. Any
     // closer and it shows through flat ground lying at that height.
     const b = m.bounds, size = Math.max(40, Math.ceil(Math.max(b.maxX - b.minX, b.maxZ - b.minZ) * 1.5 / 20) * 20), ten = v => Math.round(v / 10) * 10;
@@ -145,20 +153,44 @@ const view3d = (() => {
     return new Float32Array(out);
   }
   function buildGeo() {
+    geoAll = null;
+    const geo = state.geo;
+    if (geo) {
+      const p = new Float32Array(geo.positions.length);
+      for (let i = 0; i < p.length; i += 3) { p[i] = geo.positions[i]; p[i + 1] = geo.positions[i + 1]; p[i + 2] = -geo.positions[i + 2]; }
+      const solid = geoIndices(), walls = geoIndices(true);
+      geoAll = { p, solid, edges: creases(p, solid), walls, wallEdges: walls.length ? creases(p, walls) : null };
+    }
+    showGeo();
+  }
+  // The solid map less the floors Floors and rooms hides. A triangle or an outline goes with the floor its lowest corner is
+  // on, so a wall goes with the floor it stands on. The creases found for the whole map are filtered, not found again.
+  function showGeo() {
     drop(geoMesh, geoEdges, ghostMesh, ghostEdges); geoMesh = geoEdges = ghostMesh = ghostEdges = null;
-    const geo = state.geo; if (!geo) return;
-    const p = new Float32Array(geo.positions.length);
-    for (let i = 0; i < p.length; i += 3) { p[i] = geo.positions[i]; p[i + 1] = geo.positions[i + 1]; p[i + 2] = -geo.positions[i + 2]; }
-    const solid = geoIndices(), g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(p, 3)); g.setIndex(new T.BufferAttribute(solid, 1));
+    geoKey = outlinerHiddenFloorsKey();
+    const a = geoAll; if (!a) return;
+    const hide = geoKey ? y => outlinerFloorLook(y) === 'hidden' : null, p = a.p;
+    const tris = idx => {
+      if (!hide) return idx;
+      const out = new Uint32Array(idx.length); let n = 0;
+      for (let t = 0; t < idx.length; t += 3) { if (hide(Math.min(p[idx[t] * 3 + 1], p[idx[t + 1] * 3 + 1], p[idx[t + 2] * 3 + 1]))) continue; out[n++] = idx[t]; out[n++] = idx[t + 1]; out[n++] = idx[t + 2]; }
+      return out.slice(0, n);
+    };
+    const segs = s => {
+      if (!hide) return s;
+      const out = new Float32Array(s.length); let n = 0;
+      for (let i = 0; i < s.length; i += 6) { if (hide(Math.min(s[i + 1], s[i + 4]))) continue; for (let k = 0; k < 6; k++) out[n++] = s[i + k]; }
+      return out.slice(0, n);
+    };
+    const pa = new T.BufferAttribute(p, 3), g = new T.BufferGeometry(); g.setAttribute('position', pa); g.setIndex(new T.BufferAttribute(tris(a.solid), 1));
     // Pushed back a hair, so its outlines and the walkable film win where they touch it.
     geoMesh = new T.Mesh(g, new T.MeshPhongMaterial({ color: col('model'), specular: new T.Color(0, 0, 0), flatShading: true, side: T.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }));
-    geoEdges = new T.LineSegments(lines(creases(p, solid)), new T.LineBasicMaterial({ color: col('edge'), transparent: true, opacity: 0.55 }));
+    geoEdges = new T.LineSegments(lines(segs(a.edges)), new T.LineBasicMaterial({ color: col('edge'), transparent: true, opacity: 0.55 }));
     scene.add(geoMesh, geoEdges);
-    const walls = geoIndices(true);
-    if (walls.length) {                                    // walls you cannot see in the game but cannot walk through either: a faint skin, a dashed outline
-      const wg = new T.BufferGeometry(); wg.setAttribute('position', g.getAttribute('position')); wg.setIndex(new T.BufferAttribute(walls, 1));
+    if (a.walls.length) {                                  // walls you cannot see in the game but cannot walk through either: a faint skin, a dashed outline
+      const wg = new T.BufferGeometry(); wg.setAttribute('position', pa); wg.setIndex(new T.BufferAttribute(tris(a.walls), 1));
       ghostMesh = new T.Mesh(wg, new T.MeshBasicMaterial({ color: col('wall'), transparent: true, opacity: 0.05, side: T.DoubleSide, depthWrite: false }));
-      ghostEdges = new T.LineSegments(lines(creases(p, walls)), new T.LineDashedMaterial({ color: col('wall'), dashSize: 0.8, gapSize: 0.5, transparent: true, opacity: 0.75 }));
+      ghostEdges = new T.LineSegments(lines(segs(a.wallEdges)), new T.LineDashedMaterial({ color: col('wall'), dashSize: 0.8, gapSize: 0.5, transparent: true, opacity: 0.75 }));
       ghostEdges.computeLineDistances();
       scene.add(ghostMesh, ghostEdges);
     }
@@ -235,6 +267,9 @@ const view3d = (() => {
   const at = (o, p, lift) => { o.position.set(p[0], p[1] + lift, -p[2]); return o; };
   function syncEnemies() {
     if (!renderer) return;
+    const hiddenKey = outlinerHiddenFloorsKey();          // a floor hidden or shown again in Floors and rooms (29k-outliner.js)
+    if (mapMesh && hiddenKey !== mapKey) buildMap();
+    if (geoAll && hiddenKey !== geoKey) showGeo();
     clear(enemyGroup); clear(extraGroup);
     mono = getComputedStyle(document.body).getPropertyValue('--mono').trim() || 'monospace';
     const red = col('enemy'), blue = col('friend'), amber = col('warn'), ink = col('ink'), chosen = col('accent-text');
@@ -397,6 +432,9 @@ const view3d = (() => {
   function invalidate3() { if (renderer && state.mode === '3d' && !raf) raf = requestAnimationFrame(frame); }
   return {
     available, home, focus, syncEnemies, syncLive, screenOf, areas, invalidate: invalidate3,
+    // What is drawn of the map, for the checks: walkable triangles, their borders, solid triangles and their outlines.
+    drawn: () => ({ ground: mapMesh ? mapMesh.geometry.getAttribute('position').count / 3 : 0, borders: borderLines ? borderLines.geometry.getAttribute('position').count / 2 : 0,
+      solid: geoMesh ? geoMesh.geometry.index.count / 3 : 0, creases: geoEdges ? geoEdges.geometry.getAttribute('position').count / 2 : 0 }),
     lookFrom(p) { if (!renderer) return; camera.position.set(p[0], p[1] + 7, -(p[2] - 8)); yaw = 0; pitch = -0.72; invalidate3(); },
     open() { if (!mapMesh && state.map) buildMap(); if (!geoMesh && state.geo) buildGeo(); if (!started) { started = true; home(); } syncEnemies(); },
     dropMap() { if (renderer) { buildMap(); if (state.mode === '3d') home(); } },
