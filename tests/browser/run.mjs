@@ -3,15 +3,16 @@
 // page (tools/editor/index.html, as build.py makes it) in a headless Chromium and works it with real pointer and keyboard
 // input sent over the DevTools Protocol, so pointer capture, key handling, layout, downloads and WebGL are the browser's own.
 //
-// Five workflows, each in a fresh tab on synthetic data made here (no map or recon file from the game):
+// Six workflows, each in a fresh tab on synthetic data made here (no map or recon file from the game):
 //   1. open a scenario through the file picker and save it: the download is the file that was opened, revision counted up;
 //   2. paint a rectangle, drag a corner and give it up with Esc, finish a drag, insert a corner, move the whole area, and
 //      give a drag up by pointercancel;
 //   3. select and move enemies on a two-floor map with Shift-drag boxes, PageDown/PageUp and drags;
 //   4. Draft mode against a stand-in for the plugin's browser link (fixture.mjs): a change refused as meant for another
 //      mission, a change the game has begun and not finished, and retries that carry the same command number;
-//   5. 2D to 3D and back: no uncaught errors, and the 3D view draws each enemy where its map position projects.
-// Workflows 1-3 and 5 open the page from disk (file://), as a host does offline: served from 127.0.0.1 it links to the game.
+//   5. 2D to 3D and back: no uncaught errors, and the 3D view draws each enemy where its map position projects;
+//   6. a floor hidden in Floors and rooms leaves the 3D view (walkable ground, borders and the solid map) and comes back.
+// Workflows 1-3, 5 and 6 open the page from disk (file://), as a host does offline: served from 127.0.0.1 it links to the game.
 //
 // Browser: CHROME_PATH, else Edge in its Windows install folders, else google-chrome, chromium or chromium-browser on PATH.
 // Prints one line per check and a summary. Exit 0: all passed; 1: a check failed; 2: no browser or Node too old to run them.
@@ -443,6 +444,80 @@ async function views(browser) {
   } finally { await tab.close(); }
 }
 
+// ---------------------------------------------------------------- 6. hidden floors in 3D
+// Quads of the solid map (4 corners each, in game coordinates) as the positions and triangle indices state.geo holds.
+function solidOf(quads) {
+  const positions = [], all = [];
+  for (const q of quads) { const n = positions.length / 3; for (const c of q) positions.push(...c); all.push(n, n + 1, n + 2, n, n + 2, n + 3); }
+  return { positions, all };
+}
+// A room of the solid map: its floor at y0 and four walls up to y1.
+const room = (x0, z0, x1, z1, y0, y1) => [
+  [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+  [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]], [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+  [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], [[x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0]],
+];
+async function hiddenFloors3d(browser) {
+  const tab = await browser.tab();
+  try {
+    await tab.goto(PAGE); await tab.ready();
+    // A 40 x 40 m ground floor with an 8 x 8 m upper floor 3 m up over its middle, and the two as floors in Floors and rooms.
+    await scene(tab, plate(-20, -20, 20, 20, 0).concat(plate(-4, -4, 4, 4, 3)), [], null);
+    const ids = await tab.run(E => { E.outlinerAddFloor('Ground', [-0.5, 2.5], 0); E.outlinerAddFloor('Upper', [2.5, 5.5], 3); return E.outlinerWorkspace().floors.map(f => f.id); });
+    const upper = ids[1], flag = (what, on) => tab.run((E, id, what, on) => E.outlinerFlag('floor', id, what, on), upper, what, on);
+    const [lo, hi] = await tab.run(() => { const c = getComputedStyle(document.documentElement); return ['ground-lo', 'ground-hi'].map(k => c.getPropertyValue('--' + k).trim()); }).then(l => l.map(rgb));
+    const saved0 = await tab.run(E => E.scenarioText());
+    await tab.clickOn('#mode3d');
+    const opened = await tab.waitFor('the 3D view', 10000, E => (E.state.mode === '3d' || /3D view could not start/.test(document.getElementById('banner').textContent)) ? { mode: E.state.mode, banner: document.getElementById('banner').textContent } : null);
+    check('hidden 3D: the 3D view opens', opened.mode === '3d', opened.banner);
+    if (opened.mode !== '3d') return;
+    // Looking down on the upper floor: one point on it, one on the ground floor where nothing is above it. screenOf aims
+    // 0.9 m over the point it is given.
+    await tab.run(E => E.view3d.lookFrom([0, 3, 0])); await tab.frames(4);
+    const at = await tab.run(E => {
+      const c = document.getElementById('view3d'), one = p => { const [x, y] = E.view3d.screenOf(p); return { x, y, free: document.elementFromPoint(x, y) === c }; };
+      return { upper: one([0, 2.1, 0]), ground: one([7, -0.9, 0]) };
+    });
+    check('hidden 3D: both sample points lie on the 3D view', at.upper.free && at.ground.free, text(at));
+    const look = async () => { await tab.frames(3); const shot = await tab.screenshot(), d = await tab.run(E => E.view3d.drawn()); return { upper: shot.px(at.upper.x, at.upper.y), ground: shot.px(at.ground.x, at.ground.y), d }; };
+    const w0 = await look();
+    check('hidden 3D: with every floor shown, the upper floor is drawn over the middle', closeTo(w0.upper, hi, 12) && w0.d.ground === 4, text(w0));
+
+    await flag('hidden', true);
+    const w1 = await look();
+    check('hidden 3D: hiding the upper floor removes its walkable triangles and their borders', w1.d.ground === 2 && w1.d.borders > 0 && w1.d.borders < w0.d.borders, text(w1.d) + ' before ' + text(w0.d));
+    check('hidden 3D: the ground floor shows through where the hidden floor was', closeTo(w1.upper, lo, 12), 'pixel ' + text(w1.upper) + ', ground-lo ' + text(lo));
+    check('hidden 3D: the ground floor stays drawn where nothing was above it', closeTo(w1.ground, lo, 12) && text(w1.ground) === text(w0.ground), text(w0.ground) + ' -> ' + text(w1.ground));
+    check('hidden 3D: hiding a floor leaves the saved scenario text exactly as it was', await tab.run(E => E.scenarioText()) === saved0);
+
+    await flag('hidden', false);
+    const w2 = await look();
+    check('hidden 3D: showing the floor again draws it as before', closeTo(w2.upper, hi, 12) && text(w2.d) === text(w0.d), text(w2));
+    await flag('locked', true);
+    const w3 = await look();
+    check('hidden 3D: a locked floor is still drawn in full', closeTo(w3.upper, hi, 12) && text(w3.d) === text(w0.d), text(w3));
+    await flag('locked', false);
+
+    // The solid map: a ground-floor room, an upper room on top of it and one wall standing from the ground to 6 m. A
+    // triangle goes with the floor its lowest corner is on, so the tall wall stays with the ground floor.
+    const solid = solidOf([...room(-10, -10, 10, 10, 0, 3), ...room(-4, -4, 4, 4, 3, 6), [[15, 0, -5], [15, 0, 5], [15, 6, 5], [15, 6, -5]]]);
+    await tab.run((E, s) => {
+      E.state.geo = { positions: new Float32Array(s.positions), all: new Uint32Array(s.all), bad: new Uint8Array(s.all.length / 3), groups: [{ start: 0, count: s.all.length, layer: -1, flags: 1 }], layers: [], name: 'synthetic' };
+      E.view3d.dropGeo();
+    }, solid);
+    const s0 = await look();
+    check('hidden 3D: the synthetic solid map is drawn whole', s0.d.solid === 22 && s0.d.creases > 0, text(s0.d));
+    await flag('hidden', true);
+    const s1 = await look();
+    check('hidden 3D: hiding the upper floor removes its solid room and that room\'s outlines, and keeps the ground room and the tall wall', s1.d.solid === 12 && s1.d.creases > 0 && s1.d.creases < s0.d.creases && s1.d.ground === 2, text(s1.d) + ' before ' + text(s0.d));
+    await flag('hidden', false);
+    const s2 = await look();
+    check('hidden 3D: showing it again restores the solid map exactly', text(s2.d) === text(s0.d), text(s2.d) + ' before ' + text(s0.d));
+    check('hidden 3D: the saved scenario text is still the same', await tab.run(E => E.scenarioText()) === saved0);
+    check('hidden 3D: hiding and showing floors in 3D raise no uncaught errors', tab.errors.length === 0, tab.errors.slice(0, 3).join(' / '));
+  } finally { await tab.close(); }
+}
+
 // ---------------------------------------------------------------- the run
 async function main() {
   if (typeof globalThis.WebSocket !== 'function') {
@@ -477,7 +552,7 @@ async function main() {
       { session: 'm2-2000', markers: [Object.assign({ id: 1, live: true, waiting: false }, spawn([0, 0, 0], 'Guard', 0)), Object.assign({ id: 2, live: true, waiting: false }, spawn([8, 0, 4], 'Guard', 1))] },
     ]);
     const flows = [['open/save', () => openAndSave(browser, work)], ['area', () => paintArea(browser)], ['floors', () => mixedFloors(browser)],
-      ['live', () => draftApplyRetry(browser, link)], ['views', () => views(browser)]];
+      ['live', () => draftApplyRetry(browser, link)], ['views', () => views(browser)], ['hidden 3D', () => hiddenFloors3d(browser)]];
     for (const [name, run] of flows) {
       try { await run(); }
       catch (e) { check(name + ': the workflow runs to its end', false, e && e.stack ? e.stack.split('\n').slice(0, 3).join(' ') : String(e)); }

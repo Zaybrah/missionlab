@@ -182,6 +182,12 @@ function outlinerGroundKey() {
   if (!iso && !ws.floors.some(f => f.hidden)) return '';
   return JSON.stringify([iso, ws.floors.map(f => [f.id, f.band, f.hidden])]);
 }
+// The same for the 3D view, where only hidden floors are left out (25-view3d.js).
+function outlinerHiddenFloorsKey() {
+  const ws = olWs();
+  if (ws.review || !ws.floors.some(f => f.hidden)) return '';
+  return JSON.stringify(ws.floors.map(f => [f.id, f.band, f.hidden]));
+}
 // Hidden, faint or locked objects leave the selection, so no key or drag can still reach them.
 function outlinerPrune() {
   if (!outlinerActive()) return;

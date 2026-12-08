@@ -5,6 +5,12 @@ table in the README is the current word on what has been seen to work, on which 
 (ML-NNN) are those of `docs/backlog.md`; `docs/backlog-status.md` says where each one stands.
 
 ## Not released yet
+- **A floor hidden in Floors and rooms leaves the 3D view too.** Hiding a floor (ML-041) left its walkable ground, its
+  borders and the solid map drawn in 3D, so a hidden upper storey still covered the floor under it; only the flat map
+  left it out. The 3D view now leaves out what the flat map leaves out, and from the solid map every triangle and outline
+  whose lowest corner is on the hidden floor (a wall goes with the floor it stands on). It is display only: the saved
+  scenario, the flat map and locked floors are as before. A browser check hides and shows a floor on a synthetic
+  two-floor map with a solid map and reads the drawing and the pixels; it failed before the fix.
 - **Direct no longer moves its buttons just after it opens.** The trigger inspector, the cards, the mission graph, the
   outliner and the objectives showed and filled themselves on a timer, so for up to 0.7 s after a switch of view or tab
   the panel was incomplete and then grew; the change buttons in Direct moved down by 342 px, and a quick click landed on
